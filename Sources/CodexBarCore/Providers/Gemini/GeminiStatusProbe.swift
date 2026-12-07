@@ -265,6 +265,18 @@ public struct GeminiStatusProbe: Sendable {
 
     // MARK: - Direct API approach
 
+    @TaskLocal public static var enableCodeAssistCacheForTesting: Bool = false
+    private static let codeAssistCacheTTL: TimeInterval = 15 * 60
+    private static let codeAssistCache = GeminiCodeAssistStatusCache()
+
+    private static var isCodeAssistCacheEnabled: Bool {
+        self.enableCodeAssistCacheForTesting || !TestProcessSafety.isRunning
+    }
+
+    public static func resetCodeAssistCacheForTesting() {
+        self.codeAssistCache.clear()
+    }
+
     private static func fetchViaAPI(
         timeout: TimeInterval,
         homeDirectory: String,
@@ -283,8 +295,13 @@ public struct GeminiStatusProbe: Sendable {
             "now": "\(Date())",
         ])
 
+        let recoveryContext = OAuthRecoveryContext(
+            oauthClientResolver: oauthClientResolver,
+            antigravityAvailability: antigravityAvailability)
+
         var accessToken = creds.accessToken?.isEmpty == false ? creds.accessToken : nil
         var idToken = creds.idToken
+        var didRefresh = false
         let needsRefresh = accessToken == nil || creds.expiryDate.map { $0 < Date() } == true
         if needsRefresh {
             if accessToken == nil {
@@ -304,93 +321,124 @@ public struct GeminiStatusProbe: Sendable {
                 timeout: timeout,
                 homeDirectory: homeDirectory,
                 dataLoader: dataLoader,
-                recoveryContext: OAuthRecoveryContext(
-                    oauthClientResolver: oauthClientResolver,
-                    antigravityAvailability: antigravityAvailability))
+                recoveryContext: recoveryContext)
             idToken = (try? Self.loadCredentials(homeDirectory: homeDirectory).idToken) ?? idToken
+            didRefresh = true
         }
-        guard let accessToken else {
+        guard var activeToken = accessToken else {
             Self.log.error("No access token found")
             throw GeminiStatusProbeError.notLoggedIn
         }
 
-        // Extract account info from JWT
-        let claims = Self.extractClaimsFromToken(idToken)
+        while true {
+            let claims = Self.extractClaimsFromToken(idToken)
+            let cacheKey = "\(homeDirectory)\0\(activeToken)"
+            let useCache = Self.isCodeAssistCacheEnabled
+            var usedCachedStatus = false
+            var caStatus: CodeAssistStatus
+            var projectId: String?
 
-        // Load Code Assist status to get project ID and tier (aligned with CLI setupUser logic)
-        let caStatus = try await Self.loadCodeAssistStatus(
-            accessToken: accessToken,
-            timeout: timeout,
-            hostedDomain: claims.hostedDomain,
-            dataLoader: dataLoader)
-
-        // Determine the project ID to use for quota fetching.
-        // Priority:
-        // 1. Project ID returned by loadCodeAssist (e.g. managed project for free tier)
-        // 2. Discovered project ID from cloud resource manager (e.g. user's own project)
-        var projectId = caStatus.projectId
-        if projectId == nil {
-            projectId = try? await Self.discoverGeminiProjectId(
-                accessToken: accessToken,
-                timeout: timeout,
-                dataLoader: dataLoader)
-        }
-
-        guard let url = URL(string: Self.quotaEndpoint) else {
-            throw GeminiStatusProbeError.apiError("Invalid endpoint URL")
-        }
-
-        var request = URLRequest(url: url)
-        request.httpMethod = "POST"
-        request.setValue("Bearer \(accessToken)", forHTTPHeaderField: "Authorization")
-        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
-
-        // Include project ID for accurate quota
-        if let projectId {
-            request.httpBody = Data("{\"project\": \"\(projectId)\"}".utf8)
-        } else {
-            request.httpBody = Data("{}".utf8)
-        }
-        request.timeoutInterval = timeout
-
-        let (data, response) = try await dataLoader(request)
-
-        guard let httpResponse = response as? HTTPURLResponse else {
-            throw GeminiStatusProbeError.apiError("Invalid response")
-        }
-
-        if httpResponse.statusCode == 401 {
-            try GeminiStatusProbeError.throwIfConsumerTierDeprecated(data: data)
-            throw GeminiStatusProbeError.notLoggedIn
-        }
-
-        guard httpResponse.statusCode == 200 else {
-            try GeminiStatusProbeError.throwIfConsumerTierDeprecated(data: data)
-            // The quota 403 (`SUBSCRIPTION_REQUIRED`) carries no migration wording; only treat it as the
-            // consumer shutdown when loadCodeAssist flagged this client as unsupported AND the account is
-            // not on a licensed tier. Standard/Enterprise subscriptions are outside the shutdown, so their
-            // 403s stay generic even if Google lists the consumer tier as ineligible for every CLI caller.
-            if httpResponse.statusCode == 403,
-               caStatus.isConsumerClientUnsupported,
-               caStatus.tier != .standard
-            {
-                throw GeminiStatusProbeError.consumerTierDeprecated
+            if useCache, let cached = Self.codeAssistCache.get(key: cacheKey) {
+                caStatus = cached.status
+                projectId = cached.projectId
+                usedCachedStatus = true
+            } else {
+                caStatus = try await Self.loadCodeAssistStatus(
+                    accessToken: activeToken,
+                    timeout: timeout,
+                    hostedDomain: claims.hostedDomain,
+                    dataLoader: dataLoader)
+                projectId = caStatus.projectId
+                if projectId == nil {
+                    projectId = try? await Self.discoverGeminiProjectId(
+                        accessToken: activeToken,
+                        timeout: timeout,
+                        dataLoader: dataLoader)
+                }
+                if useCache, caStatus.tier != nil || projectId != nil || caStatus.paidTierName != nil {
+                    Self.codeAssistCache.set(
+                        key: cacheKey,
+                        status: caStatus,
+                        projectId: projectId,
+                        ttl: Self.codeAssistCacheTTL)
+                }
             }
-            throw GeminiStatusProbeError.apiError("HTTP \(httpResponse.statusCode)")
+
+            guard let url = URL(string: Self.quotaEndpoint) else {
+                throw GeminiStatusProbeError.apiError("Invalid endpoint URL")
+            }
+
+            var request = URLRequest(url: url)
+            request.httpMethod = "POST"
+            request.setValue("Bearer \(activeToken)", forHTTPHeaderField: "Authorization")
+            request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+            if let projectId {
+                request.httpBody = Data("{\"project\": \"\(projectId)\"}".utf8)
+            } else {
+                request.httpBody = Data("{}".utf8)
+            }
+            request.timeoutInterval = timeout
+
+            let (data, response) = try await dataLoader(request)
+
+            guard let httpResponse = response as? HTTPURLResponse else {
+                throw GeminiStatusProbeError.apiError("Invalid response")
+            }
+
+            if httpResponse.statusCode == 401 {
+                Self.codeAssistCache.remove(key: cacheKey)
+                try GeminiStatusProbeError.throwIfConsumerTierDeprecated(data: data)
+                if !didRefresh, let refreshToken = creds.refreshToken, !refreshToken.isEmpty {
+                    Self.log.info("Quota endpoint returned 401; refreshing Gemini OAuth token once")
+                    activeToken = try await Self.refreshAccessToken(
+                        refreshToken: refreshToken,
+                        timeout: timeout,
+                        homeDirectory: homeDirectory,
+                        dataLoader: dataLoader,
+                        recoveryContext: recoveryContext)
+                    idToken = (try? Self.loadCredentials(homeDirectory: homeDirectory).idToken) ?? idToken
+                    didRefresh = true
+                    continue
+                }
+                throw GeminiStatusProbeError.notLoggedIn
+            }
+
+            guard httpResponse.statusCode == 200 else {
+                Self.codeAssistCache.remove(key: cacheKey)
+                try GeminiStatusProbeError.throwIfConsumerTierDeprecated(data: data)
+                if httpResponse.statusCode == 403, usedCachedStatus {
+                    caStatus = try await Self.loadCodeAssistStatus(
+                        accessToken: activeToken,
+                        timeout: timeout,
+                        hostedDomain: claims.hostedDomain,
+                        dataLoader: dataLoader)
+                }
+                // The quota 403 (`SUBSCRIPTION_REQUIRED`) carries no migration wording; only treat it as the
+                // consumer shutdown when loadCodeAssist flagged this client as unsupported AND the account is
+                // not on a licensed tier. Standard/Enterprise subscriptions are outside the shutdown, so their
+                // 403s stay generic even if Google lists the consumer tier as ineligible for every CLI caller.
+                if httpResponse.statusCode == 403,
+                   caStatus.isConsumerClientUnsupported,
+                   caStatus.tier != .standard
+                {
+                    throw GeminiStatusProbeError.consumerTierDeprecated
+                }
+                throw GeminiStatusProbeError.apiError("HTTP \(httpResponse.statusCode)")
+            }
+
+            let snapshot = try Self.parseAPIResponse(data, email: claims.email)
+
+            let plan = Self.resolveAccountPlan(
+                tier: caStatus.tier,
+                hostedDomain: claims.hostedDomain,
+                paidTierName: caStatus.paidTierName)
+
+            return GeminiStatusSnapshot(
+                modelQuotas: snapshot.modelQuotas,
+                rawText: snapshot.rawText,
+                accountEmail: snapshot.accountEmail,
+                accountPlan: plan)
         }
-
-        let snapshot = try Self.parseAPIResponse(data, email: claims.email)
-
-        let plan = Self.resolveAccountPlan(
-            tier: caStatus.tier,
-            hostedDomain: claims.hostedDomain,
-            paidTierName: caStatus.paidTierName)
-
-        return GeminiStatusSnapshot(
-            modelQuotas: snapshot.modelQuotas,
-            rawText: snapshot.rawText,
-            accountEmail: snapshot.accountEmail,
-            accountPlan: plan)
     }
 
     private static func discoverGeminiProjectId(
@@ -1493,5 +1541,53 @@ private final class GeminiProcessTimeoutState: @unchecked Sendable {
         self.lock.lock()
         self.timedOut = true
         self.lock.unlock()
+    }
+}
+
+extension GeminiStatusProbe {
+    fileprivate final class GeminiCodeAssistStatusCache: @unchecked Sendable {
+        struct Entry {
+            let status: CodeAssistStatus
+            let projectId: String?
+            let expiresAt: Date
+        }
+
+        private let lock = NSLock()
+        private var entries: [String: Entry] = [:]
+
+        func get(key: String, now: Date = Date()) -> (status: CodeAssistStatus, projectId: String?)? {
+            self.lock.lock()
+            defer { self.lock.unlock() }
+            guard let entry = self.entries[key] else { return nil }
+            guard entry.expiresAt > now else {
+                self.entries.removeValue(forKey: key)
+                return nil
+            }
+            return (entry.status, entry.projectId)
+        }
+
+        func set(key: String, status: CodeAssistStatus, projectId: String?, ttl: TimeInterval, now: Date = Date()) {
+            self.lock.lock()
+            if self.entries.count >= 32 {
+                self.entries = self.entries.filter { $0.value.expiresAt > now }
+            }
+            self.entries[key] = Entry(
+                status: status,
+                projectId: projectId,
+                expiresAt: now.addingTimeInterval(max(1, ttl)))
+            self.lock.unlock()
+        }
+
+        func remove(key: String) {
+            self.lock.lock()
+            self.entries.removeValue(forKey: key)
+            self.lock.unlock()
+        }
+
+        func clear() {
+            self.lock.lock()
+            self.entries.removeAll()
+            self.lock.unlock()
+        }
     }
 }

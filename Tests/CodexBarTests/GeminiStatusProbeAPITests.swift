@@ -819,6 +819,121 @@ struct GeminiStatusProbeAPITests {
         }
     }
 
+    @Test
+    func `refreshes once and retries when quota endpoint returns 401 with stored refresh token`() async throws {
+        let env = try GeminiTestEnvironment()
+        defer { env.cleanup() }
+        try env.writeCredentials(
+            accessToken: "revoked-token",
+            refreshToken: "refresh-token",
+            expiry: Date().addingTimeInterval(3600),
+            idToken: GeminiAPITestHelpers.makeIDToken(email: "user@example.com"))
+
+        let dataLoader = GeminiAPITestHelpers.dataLoader { request in
+            guard let url = request.url, let host = url.host else {
+                throw URLError(.badURL)
+            }
+            switch host {
+            case "oauth2.googleapis.com":
+                let json = GeminiAPITestHelpers.jsonData([
+                    "access_token": "fresh-token",
+                    "expires_in": 3600,
+                    "id_token": GeminiAPITestHelpers.makeIDToken(email: "user@example.com"),
+                ])
+                return GeminiAPITestHelpers.response(url: url.absoluteString, status: 200, body: json)
+            case "cloudresourcemanager.googleapis.com":
+                return GeminiAPITestHelpers.response(
+                    url: url.absoluteString,
+                    status: 200,
+                    body: GeminiAPITestHelpers.jsonData(["projects": []]))
+            case "cloudcode-pa.googleapis.com":
+                let auth = request.value(forHTTPHeaderField: "Authorization")
+                if url.path == "/v1internal:loadCodeAssist" {
+                    guard auth == "Bearer fresh-token" else {
+                        return GeminiAPITestHelpers.response(url: url.absoluteString, status: 401, body: Data())
+                    }
+                    return GeminiAPITestHelpers.response(
+                        url: url.absoluteString,
+                        status: 200,
+                        body: GeminiAPITestHelpers.loadCodeAssistStandardTierResponse())
+                }
+                if url.path == "/v1internal:retrieveUserQuota" {
+                    guard auth == "Bearer fresh-token" else {
+                        return GeminiAPITestHelpers.response(url: url.absoluteString, status: 401, body: Data())
+                    }
+                    return GeminiAPITestHelpers.response(
+                        url: url.absoluteString,
+                        status: 200,
+                        body: GeminiAPITestHelpers.sampleQuotaResponse())
+                }
+                return GeminiAPITestHelpers.response(url: url.absoluteString, status: 404, body: Data())
+            default:
+                return GeminiAPITestHelpers.response(url: url.absoluteString, status: 404, body: Data())
+            }
+        }
+
+        let probe = GeminiStatusProbe(
+            timeout: 2,
+            homeDirectory: env.homeURL.path,
+            dataLoader: dataLoader,
+            oauthClientResolver: { .init(clientID: "test-id", clientSecret: "test-secret") },
+            antigravityAvailability: { false })
+        let snapshot = try await probe.fetch()
+        #expect(snapshot.accountPlan == "Paid")
+        let updated = try env.readCredentials()
+        #expect(updated["access_token"] as? String == "fresh-token")
+    }
+
+    @Test
+    func `reuses cached Code Assist status across steady-state refreshes`() async throws {
+        let env = try GeminiTestEnvironment()
+        defer { env.cleanup() }
+        GeminiStatusProbe.resetCodeAssistCacheForTesting()
+        defer { GeminiStatusProbe.resetCodeAssistCacheForTesting() }
+
+        try env.writeCredentials(
+            accessToken: "cached-token",
+            refreshToken: nil,
+            expiry: Date().addingTimeInterval(3600),
+            idToken: GeminiAPITestHelpers.makeIDToken(email: "user@example.com"))
+
+        let loadCalls = LoaderCalls()
+        let dataLoader = GeminiAPITestHelpers.dataLoader { request in
+            guard let url = request.url, let host = url.host else {
+                throw URLError(.badURL)
+            }
+            if host == "cloudcode-pa.googleapis.com", url.path == "/v1internal:loadCodeAssist" {
+                loadCalls.incrementPrimary()
+                return GeminiAPITestHelpers.response(
+                    url: url.absoluteString,
+                    status: 200,
+                    body: GeminiAPITestHelpers.loadCodeAssistResponse(
+                        tierId: "standard-tier",
+                        projectId: "cached-project-1"))
+            }
+            if host == "cloudcode-pa.googleapis.com", url.path == "/v1internal:retrieveUserQuota" {
+                loadCalls.incrementFallback()
+                return GeminiAPITestHelpers.response(
+                    url: url.absoluteString,
+                    status: 200,
+                    body: GeminiAPITestHelpers.sampleQuotaResponse())
+            }
+            return GeminiAPITestHelpers.response(url: url.absoluteString, status: 404, body: Data())
+        }
+
+        let probe = GeminiStatusProbe(timeout: 2, homeDirectory: env.homeURL.path, dataLoader: dataLoader)
+        try await GeminiStatusProbe.$enableCodeAssistCacheForTesting.withValue(true) {
+            let first = try await probe.fetch()
+            let second = try await probe.fetch()
+            #expect(first.accountPlan == "Paid")
+            #expect(second.accountPlan == "Paid")
+        }
+
+        let counts = loadCalls.counts()
+        #expect(counts.primary == 1)
+        #expect(counts.fallback == 2)
+    }
+
     private static func expectError(
         _ expected: GeminiStatusProbeError,
         operation: () async throws -> Void) async

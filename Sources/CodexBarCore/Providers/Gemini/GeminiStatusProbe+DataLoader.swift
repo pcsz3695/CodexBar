@@ -4,12 +4,17 @@ import FoundationNetworking
 #endif
 
 extension GeminiStatusProbe {
+    /// Ephemeral cookie-isolated transport with a no-redirect curl timeout fallback for `gemini-web`.
+    public static let webTransport: any ProviderHTTPTransport = GeminiWebHTTPTransport()
+
     public static func defaultDataLoader(for request: URLRequest) async throws -> (Data, URLResponse) {
         let loader = Self.dataLoaderWithCurlFallback(
             primary: { request in
                 try await ProviderHTTPClient.shared.data(for: request)
             },
-            fallback: Self.curlDataLoader)
+            fallback: { request in
+                try await Self.curlDataLoader(for: request, followRedirects: true)
+            })
         return try await loader(request)
     }
 
@@ -34,14 +39,27 @@ extension GeminiStatusProbe {
 
     private static func isURLSessionTimeout(_ error: Error) -> Bool {
         if let urlError = error as? URLError {
-            return urlError.code == .timedOut
+            return Self.shouldFallbackToCurl(code: urlError.code)
         }
 
         let nsError = error as NSError
-        return nsError.domain == NSURLErrorDomain && nsError.code == NSURLErrorTimedOut
+        guard nsError.domain == NSURLErrorDomain else { return false }
+        return Self.shouldFallbackToCurl(code: URLError.Code(rawValue: nsError.code))
     }
 
-    private static func curlDataLoader(for request: URLRequest) async throws -> (Data, URLResponse) {
+    private static func shouldFallbackToCurl(code: URLError.Code) -> Bool {
+        switch code {
+        case .timedOut, .secureConnectionFailed, .networkConnectionLost, .cannotConnectToHost:
+            true
+        default:
+            false
+        }
+    }
+
+    static func curlDataLoader(
+        for request: URLRequest,
+        followRedirects: Bool = true) async throws -> (Data, URLResponse)
+    {
         guard let url = request.url else {
             throw URLError(.badURL)
         }
@@ -57,7 +75,10 @@ extension GeminiStatusProbe {
             try? fileManager.removeItem(at: tempDir)
         }
 
-        let configURL = try Self.writeCurlRequest(request, to: tempDir)
+        let configURL = try Self.writeCurlRequest(
+            request,
+            to: tempDir,
+            followRedirects: followRedirects)
 
         let result = try await SubprocessRunner.run(
             binary: "/usr/bin/curl",
@@ -69,16 +90,22 @@ extension GeminiStatusProbe {
         return try Self.parseCurlDataLoaderResult(result.stdout, url: url)
     }
 
-    static func writeCurlRequest(_ request: URLRequest, to tempDir: URL) throws -> URL {
+    static func writeCurlRequest(
+        _ request: URLRequest,
+        to tempDir: URL,
+        followRedirects: Bool = true) throws -> URL
+    {
         guard let url = request.url else { throw URLError(.badURL) }
         let configURL = tempDir.appendingPathComponent("curl.conf")
         var config = [
             "silent",
             "show-error",
-            "location",
-            "url = \(Self.curlConfigQuote(url.absoluteString))",
-            "max-time = \(max(1, Int(ceil(request.timeoutInterval))))",
         ]
+        if followRedirects {
+            config.append("location")
+        }
+        config.append("url = \(Self.curlConfigQuote(url.absoluteString))")
+        config.append("max-time = \(max(1, Int(ceil(request.timeoutInterval))))")
 
         if let method = request.httpMethod, !method.isEmpty {
             config.append("request = \(Self.curlConfigQuote(method))")
@@ -132,5 +159,61 @@ extension GeminiStatusProbe {
         }
 
         return (Data(body.utf8), response)
+    }
+}
+
+private struct GeminiWebHTTPTransport: ProviderHTTPTransport {
+    private static let session: URLSession = {
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.timeoutIntervalForRequest = 10
+        configuration.timeoutIntervalForResource = 20
+        configuration.httpCookieStorage = nil
+        configuration.httpShouldSetCookies = false
+        configuration.urlCredentialStorage = nil
+        configuration.urlCache = nil
+        #if !os(Linux)
+        configuration.waitsForConnectivity = false
+        #endif
+        return URLSession(
+            configuration: configuration,
+            delegate: SameOriginCookieRedirectDelegate(),
+            delegateQueue: nil)
+    }()
+
+    func data(for request: URLRequest) async throws -> (Data, URLResponse) {
+        let loader = GeminiStatusProbe.dataLoaderWithCurlFallback(
+            primary: { request in
+                try await Self.session.data(for: request)
+            },
+            fallback: { request in
+                // Never follow redirects in curl when sending Cookie headers so cross-origin login
+                // redirects surface as HTTP 302 without forwarding session cookies off-origin.
+                try await GeminiStatusProbe.curlDataLoader(for: request, followRedirects: false)
+            })
+        return try await loader(request)
+    }
+
+    private final class SameOriginCookieRedirectDelegate: NSObject, URLSessionTaskDelegate, @unchecked Sendable {
+        func urlSession(
+            _: URLSession,
+            task: URLSessionTask,
+            willPerformHTTPRedirection _: HTTPURLResponse,
+            newRequest request: URLRequest,
+            completionHandler: @escaping @Sendable (URLRequest?) -> Void)
+        {
+            guard var guarded = ProviderHTTPRedirectGuardDelegate.guardedRedirectRequest(
+                originalURL: task.originalRequest?.url,
+                redirectRequest: request)
+            else {
+                completionHandler(nil)
+                return
+            }
+            if guarded.value(forHTTPHeaderField: "Cookie") == nil,
+               let cookie = task.originalRequest?.value(forHTTPHeaderField: "Cookie")
+            {
+                guarded.setValue(cookie, forHTTPHeaderField: "Cookie")
+            }
+            completionHandler(guarded)
+        }
     }
 }

@@ -119,6 +119,19 @@ struct GeminiProviderImplementation: ProviderImplementation {
                                 enabled: true)
                             await context.store.refreshProvider(.antigravity, allowDisabled: true)
                         }),
+                    ProviderSettingsActionDescriptor(
+                        id: "gemini-switch-to-web",
+                        title: "Gemini app",
+                        style: .bordered,
+                        isVisible: nil,
+                        perform: {
+                            context.store.clearProviderState(.gemini)
+                            context.store.clearGeminiConsumerTierDeprecationObservation()
+                            context.settings.updateProviderConfig(provider: .gemini) {
+                                $0.source = .web
+                            }
+                            await context.store.refreshProvider(.gemini, allowDisabled: true)
+                        }),
                 ],
                 isVisible: nil),
         ]

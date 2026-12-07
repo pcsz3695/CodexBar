@@ -1,0 +1,83 @@
+name: Build macOS CodexBar.app (Ad-Hoc)
+
+on:
+  push:
+    branches:
+      - gemini-quota-opt
+  workflow_dispatch:
+    inputs:
+      run_gemini_tests:
+        description: Run Gemini unit & plugin tests before packaging
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+
+concurrency:
+  group: build-macos-adhoc-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build-app:
+    runs-on: xcode-27
+    timeout-minutes: 60
+    env:
+      MACOSX_DEPLOYMENT_TARGET: "14.0"
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Select Xcode
+        run: |
+          set -euo pipefail
+          if [[ -d "/Applications/Xcode_27.0.app/Contents/Developer" ]]; then
+            sudo xcode-select -s /Applications/Xcode_27.0.app/Contents/Developer
+            echo "DEVELOPER_DIR=/Applications/Xcode_27.0.app/Contents/Developer" >> "$GITHUB_ENV"
+          fi
+          xcodebuild -version
+          swift --version
+
+      - name: Verify provider manifests and parser hash
+        run: |
+          set -euo pipefail
+          ./Scripts/regenerate-provider-manifests.sh --check
+          ./Scripts/regenerate-codex-parser-hash.sh --check
+
+      - name: Run Gemini tests
+        if: ${{ github.event_name != 'workflow_dispatch' || inputs.run_gemini_tests }}
+        run: |
+          set -euo pipefail
+          swift test --filter Gemini
+
+      - name: Ensure xcodegen if Widget project is missing
+        run: |
+          set -euo pipefail
+          if [[ ! -f "WidgetExtension/CodexBarWidgetExtension.xcodeproj/project.pbxproj" ]]; then
+            brew install xcodegen
+          fi
+
+      - name: Package CodexBar.app (arm64, ad-hoc)
+        env:
+          CODEXBAR_SIGNING: adhoc
+          ARCHES: arm64
+        run: |
+          set -euo pipefail
+          ./Scripts/package_app.sh release
+
+      - name: Archive CodexBar.app
+        run: |
+          set -euo pipefail
+          source version.env
+          ARCHIVE_NAME="CodexBar-macos-arm64-${MARKETING_VERSION}-gemini-opt.zip"
+          ditto -c -k --sequesterRsrc --keepParent CodexBar.app "$ARCHIVE_NAME"
+          ls -lh "$ARCHIVE_NAME"
+          echo "ARCHIVE_NAME=$ARCHIVE_NAME" >> "$GITHUB_ENV"
+
+      - name: Upload CodexBar.app artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: CodexBar-macos-arm64-app
+          path: ${{ env.ARCHIVE_NAME }}
+          retention-days: 30
+          if-no-files-found: error

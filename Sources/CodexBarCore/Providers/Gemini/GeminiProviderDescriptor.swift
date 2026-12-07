@@ -24,8 +24,12 @@ public enum GeminiProviderDescriptor {
                 isPrimaryProvider: false,
                 usesAccountFallback: false,
                 sharePlanLabels: [
-                    "free": "Free", "paid": "Paid", "plus": "Plus", "workspace": "Workspace",
-                    "legacy": "Legacy", "gemini code assist in google one ai pro": "Google One AI Pro",
+                    "free": "Free", "paid": "Paid", "plus": "Plus", "pro": "Pro", "ultra": "Ultra",
+                    "workspace": "Workspace", "legacy": "Legacy",
+                    "google one ai pro": "Google One AI Pro",
+                    "google one ai ultra": "Google One AI Ultra",
+                    "gemini code assist in google one ai pro": "Google One AI Pro",
+                    "gemini code assist in google one ai ultra": "Google One AI Ultra",
                 ],
                 debugLogUnavailableMessage: "Gemini debug log not yet implemented",
                 debugPane: ProviderDebugPaneCapabilities(errorSimulationOrder: 2),
@@ -83,6 +87,7 @@ public enum GeminiProviderDescriptor {
                         bundledPlugin: "gemini-web",
                         sourceLabel: "Gemini app",
                         kind: .web,
+                        transport: GeminiStatusProbe.webTransport,
                         timeout: context.webTimeout,
                         resolveValues: { _ in .init() },
                         isEnabled: { _ in true })]

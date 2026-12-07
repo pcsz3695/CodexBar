@@ -16,12 +16,22 @@ struct GeminiWebPluginTests {
     ]}}}},"errors":[{"message":"Unrelated upsell unavailable"}]}]
     """#
 
+    private static let ultraUsage = #"""
+    [{"data":{"viewer":{"email":"ultra@example.com","rpcs":{"getUsageInfo":{"subscriptionTier":"TIER2","pools":[
+      {"poolType":"GXU_FIVE_HOURLY","percentageUsed":0.12,
+       "gxu":{"windowRefreshesAt":"2026-10-15T05:43:53.558200Z"}},
+      {"poolType":"GXU_WEEKLY","percentageUsed":0.05,
+       "gxu":{"windowRefreshesAt":"2026-10-21T04:43:53.558273Z"}}
+    ]}}}}}]
+    """#
+
     @Test(arguments: BundledPluginTestSupport.engines)
-    func `Gemini app query maps fractions and stops at the first validated session`(
+    func `Gemini app query maps fractions and caches the first validated session`(
         engine: ProviderPluginEngineKind) async throws
     {
         let fixture = Fixture([(200, Self.usage), (200, "must not be requested")])
-        let usage = try await Self.fetch(engine, fixture: fixture)
+        let accepted = AcceptedTrace()
+        let usage = try await Self.fetch(engine, fixture: fixture, accepted: accepted)
         #expect(usage.primary?.usedPercent == 24)
         #expect(usage.primary?.windowMinutes == 300)
         #expect(usage.primary?.resetsAt != nil)
@@ -32,6 +42,20 @@ struct GeminiWebPluginTests {
         #expect(usage.identity?.accountEmail == nil)
         #expect(await fixture.requests == 1)
         #expect(await fixture.sessions == 1)
+        #expect(accepted.count == 1)
+    }
+
+    @Test(arguments: BundledPluginTestSupport.engines)
+    func `Ultra tier and viewer email map onto identity`(
+        engine: ProviderPluginEngineKind) async throws
+    {
+        let fixture = Fixture([(200, Self.ultraUsage)])
+        let usage = try await Self.fetch(engine, fixture: fixture)
+        #expect(usage.primary?.usedPercent == 12)
+        #expect(usage.secondary?.usedPercent == 5)
+        #expect(usage.identity?.loginMethod == "Ultra")
+        #expect(usage.identity?.accountEmail == "ultra@example.com")
+        #expect(await fixture.requests == 1)
     }
 
     @Test(arguments: BundledPluginTestSupport.engines)
@@ -53,21 +77,39 @@ struct GeminiWebPluginTests {
 
     @Test(arguments: BundledPluginTestSupport.engines)
     func `accounts without reported quota do not manufacture empty bars`(engine: ProviderPluginEngineKind) async {
-        let body = #"[{"data":{"viewer":{"rpcs":{"getUsageInfo":{"pools":[]}}}}}]"#
-        let fixture = Fixture([(200, body), (200, Self.usage)])
+        let empty = #"[{"data":{"viewer":{"rpcs":{"getUsageInfo":{"pools":[]}}}}}]"#
+        let signedOut = #"[{"data":{"viewer":null}}]"#
+        let fixture = Fixture([(200, empty), (200, signedOut)])
         await #expect {
-            try await Self.fetch(engine, fixture: fixture)
+            try await Self.fetch(engine, fixture: fixture, sessionLimit: 1)
         } throws: { ($0 as? ProviderFetchClassifiedError)?.kind == .providerUnavailable }
-        #expect(await fixture.requests == 1)
         #expect(await fixture.sessions == 1)
     }
 
     @Test(arguments: BundledPluginTestSupport.engines)
-    func `signed out sessions allow the next browser candidate`(engine: ProviderPluginEngineKind) async throws {
-        let fixture = Fixture([(200, #"[{"data":{"viewer":null}}]"#), (200, Self.usage)])
+    func `free default account advances to secondary authuser slot or next browser profile`(
+        engine: ProviderPluginEngineKind) async throws
+    {
+        let empty = #"[{"data":{"viewer":{"rpcs":{"getUsageInfo":{"pools":[]}}}}}]"#
+        let signedOut = #"[{"data":{"viewer":null}}]"#
+        // Session 1 has authuser=0 without windows and no authuser=1; Session 2 has Ultra quota.
+        let fixture = Fixture([(200, empty), (200, signedOut), (200, Self.ultraUsage)])
+        let accepted = AcceptedTrace()
+        let usage = try await Self.fetch(engine, fixture: fixture, sessionLimit: 2, accepted: accepted)
+        #expect(usage.identity?.loginMethod == "Ultra")
+        #expect(await fixture.sessions == 2)
+        #expect(accepted.count == 1)
+    }
+
+    @Test(arguments: BundledPluginTestSupport.engines)
+    func `signed out and redirected sessions allow the next browser candidate`(
+        engine: ProviderPluginEngineKind) async throws
+    {
+        let fixture = Fixture([(302, ""), (200, #"[{"data":{"viewer":null}}]"#), (200, Self.usage)])
         let usage = try await Self.fetch(engine, fixture: fixture)
         #expect(usage.primary?.usedPercent == 24)
-        #expect(await fixture.requests == 2)
+        #expect(await fixture.requests == 3)
+        #expect(await fixture.sessions == 3)
     }
 
     @Test(arguments: BundledPluginTestSupport.engines)
@@ -97,13 +139,13 @@ struct GeminiWebPluginTests {
     }
 
     @Test(arguments: BundledPluginTestSupport.engines)
-    func `disabled cookies never read a browser and sessions stay nonpersistent`(
+    func `disabled cookies never read a browser and validated sessions are cached`(
         engine: ProviderPluginEngineKind) async throws
     {
         let runtime = try BundledPluginTestSupport.runtime(
             "gemini-web", engine: engine, transport: Fixture([(200, Self.usage)]))
         let policy = try #require(runtime.manifest.cookiePolicy)
-        #expect(policy.cache == .nonpersistent)
+        #expect(policy.cache == .validatedSingleEntry)
         #expect(policy.allowsImportAttempt(runtime: .app, interaction: .background))
         await #expect {
             try await runtime.fetchUsage(cookieSource: .off, cookieSessionResolver: { _, _ in
@@ -113,9 +155,33 @@ struct GeminiWebPluginTests {
         } throws: { ($0 as? ProviderFetchClassifiedError)?.kind == .missingCredential }
     }
 
-    private static func fetch(_ engine: ProviderPluginEngineKind, fixture: Fixture) async throws -> UsageSnapshot {
+    private static func fetch(
+        _ engine: ProviderPluginEngineKind,
+        fixture: Fixture,
+        sessionLimit: Int? = nil,
+        accepted: AcceptedTrace? = nil) async throws -> UsageSnapshot
+    {
         let runtime = try BundledPluginTestSupport.runtime("gemini-web", engine: engine, transport: fixture)
-        return try await runtime.fetchUsage(cookieSessionResolver: { _, _ in await fixture.nextSession() })
+        return try await runtime.fetchUsage(
+            cookieSessionResolver: { _, _ in await fixture.nextSession(limit: sessionLimit) },
+            cookieSessionInvalidator: { _, _ in },
+            cookieSessionValidator: { domain, id in
+                #expect(domain == "gemini.google.com")
+                accepted?.record(id)
+            })
+    }
+
+    private final class AcceptedTrace: @unchecked Sendable {
+        private let lock = NSLock()
+        private var ids: [String] = []
+
+        func record(_ id: String) {
+            self.lock.withLock { self.ids.append(id) }
+        }
+
+        var count: Int {
+            self.lock.withLock { self.ids.count }
+        }
     }
 
     private actor Fixture: ProviderHTTPTransport {
@@ -127,8 +193,9 @@ struct GeminiWebPluginTests {
             self.responses = responses
         }
 
-        func nextSession() -> ProviderPluginCookieSession? {
-            guard self.sessions < self.responses.count else { return nil }
+        func nextSession(limit: Int? = nil) -> ProviderPluginCookieSession? {
+            let maxSessions = limit ?? self.responses.count
+            guard self.sessions < maxSessions else { return nil }
             self.sessions += 1
             return .init(
                 header: "SID=fixture-\(self.sessions)",
