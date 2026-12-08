@@ -48,7 +48,17 @@ jobs:
         if: ${{ github.event_name != 'workflow_dispatch' || inputs.run_gemini_tests }}
         run: |
           set -euo pipefail
-          swift test --filter Gemini
+          source Scripts/test_environment.sh
+          TEST_HOME="$(mktemp -d "${RUNNER_TEMP}/codexbar-test-home.XXXXXX")"
+          trap 'rm -rf "$TEST_HOME"' EXIT
+          swift build --build-tests
+          BIN_DIR="$(swift build --show-bin-path)"
+          if [[ -d "$BIN_DIR/Sparkle.framework" && ! -e "$BIN_DIR/PackageFrameworks/Sparkle.framework" ]]; then
+            mkdir -p "$BIN_DIR/PackageFrameworks"
+            ln -s ../Sparkle.framework "$BIN_DIR/PackageFrameworks/Sparkle.framework"
+          fi
+          HOME="$TEST_HOME" CFFIXED_USER_HOME="$TEST_HOME" \
+            swift test --skip-build --no-parallel --filter Gemini
 
       - name: Ensure xcodegen if Widget project is missing
         run: |
